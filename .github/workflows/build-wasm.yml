@@ -1,0 +1,51 @@
+name: Build WebAssembly
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: emscripten/emsdk:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Localizar el codigo y aplicar cambios de portabilidad
+        run: |
+          MAIN=$(find . -name main.c -not -path './.git/*' | head -1)
+          SRC=$(dirname "$MAIN")
+          echo "SRC=$SRC" >> "$GITHUB_ENV"
+          echo "Codigo en: $SRC"
+          python3 - "$SRC" <<'PY'
+          import sys, pathlib
+          src = pathlib.Path(sys.argv[1])
+          # 1) utils.c necesita errno.h fuera de Windows
+          p = src / "modules" / "utils.c"
+          s = p.read_bytes().decode("utf-8", "surrogateescape")
+          if "<errno.h>" not in s:
+              s = "#include <errno.h>\n" + s
+          p.write_bytes(s.encode("utf-8", "surrogateescape"))
+          # 2) system("cls") -> caracter de limpieza que interpreta la pagina
+          for p in src.rglob("*.c"):
+              s = p.read_bytes().decode("utf-8", "surrogateescape")
+              if 'system("cls");' in s and "__EMSCRIPTEN__" not in s:
+                  s = s.replace('system("cls");',
+                      '\n#ifdef __EMSCRIPTEN__\nputchar(12); fflush(stdout);\n#else\nsystem("cls");\n#endif\n')
+                  p.write_bytes(s.encode("utf-8", "surrogateescape"))
+          PY
+
+      - name: Compilar a WebAssembly
+        run: |
+          mkdir -p out
+          emcc -O2 -w -I"$SRC/headers" "$SRC/main.c" "$SRC"/modules/*.c -o out/vm.js \
+            -sMODULARIZE=1 -sEXPORT_NAME=createVM -sENVIRONMENT=web \
+            -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS \
+            -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vm-wasm
+          path: out/
